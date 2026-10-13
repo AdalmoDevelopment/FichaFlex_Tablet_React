@@ -317,7 +317,7 @@ app.put('/api/update-fichaje', async (req, res) => {
       `, [nfc_id]);
       const registro = registroRows[0];
 
-      if (registro && registro.tipo_fichaje && registro.tipo_fichaje !== 'Laboral') {
+      if (registro && registro.tipo_fichaje && registro.tipo_fichaje !== 'Laboral' && registro.tipo_fichaje !== 'No Laboral') {
         const hora = new Date().toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' });
         emitNotification('fichaje.aviso_no_laboral', {
           user_id: registro.id_user,
