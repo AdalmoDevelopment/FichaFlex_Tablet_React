@@ -1,154 +1,87 @@
 /**
- * Tests para la lógica de los endpoints de la API.
- * No importamos api/index.js directamente (usa import.meta.url).
- * En su lugar recreamos los handlers con Express + DB mockeada.
+ * @jest-environment node
+ *
+ * Tests de los endpoints de api/index.js. Se importa la app real (no una copia de los handlers)
+ * con MySQL, dotenv y fetch mockeados: así cualquier cambio en la API se prueba de verdad.
  */
 import http from "http";
-import express from "express";
+import mysql from "mysql2/promise";
+import app from "../api/index.js";
 
-// ─── Mock DB ───
+// Sin esto se cargaría el .env real de la máquina
+jest.mock("dotenv", () => ({ config: jest.fn() }));
 
-const mockPoolQuery = jest.fn();
-const mockConnQuery = jest.fn();
-const mockBeginTransaction = jest.fn().mockResolvedValue();
-const mockCommit = jest.fn().mockResolvedValue();
-const mockRollback = jest.fn().mockResolvedValue();
-const mockRelease = jest.fn();
+// La factory no puede usar variables del test (jest.mock se ejecuta antes): el pool se crea aquí
+// y se recupera con mysql.__pool
+jest.mock("mysql2/promise", () => {
+  const conn = {
+    query: jest.fn(),
+    beginTransaction: jest.fn(),
+    commit: jest.fn(),
+    rollback: jest.fn(),
+    release: jest.fn(),
+  };
+  const pool = { query: jest.fn(), getConnection: jest.fn(), __conn: conn };
+  return { createPool: jest.fn(() => pool), __pool: pool };
+});
 
-const mockConnection = {
-  query: mockConnQuery,
-  beginTransaction: mockBeginTransaction,
-  commit: mockCommit,
-  rollback: mockRollback,
-  release: mockRelease,
-};
+const pool = mysql.__pool;
+const conn = pool.__conn;
 
-const mockPool = {
-  query: mockPoolQuery,
-  getConnection: jest.fn().mockResolvedValue(mockConnection),
-};
-
-// ─── Recreamos los handlers tal cual están en api/index.js ───
-
-function createApp(db) {
-  const app = express();
-  app.use(express.json());
-
-  app.post("/api/validate", async (req, res) => {
-    const { cardNumber } = req.body;
-    if (!cardNumber) {
-      return res.status(400).json({ error: "Falta cardNumber" });
-    }
-    try {
-      const [rows] = await db.query(
-        expect.any(String),
-        [cardNumber]
-      );
-      if (rows.length === 0) {
-        return res.status(404).json({ valid: false, message: "Tarjeta no válida" });
-      }
-      await db.query(expect.any(String), [rows[0].advance_id]);
-      return res.json({ valid: true, data: rows[0] });
-    } catch (error) {
-      return res.status(500).json({ error: "Error en la base de datos" });
-    }
-  });
-
-  app.put("/api/update-fichaje", async (req, res) => {
-    const {
-      nfc_id, nombre, in_time, out_time, pause_time, restart_time,
-      pause, restart, pauseState, action, delegacion,
-    } = req.body;
-    let { fechaTarget } = req.body;
-    const conn = await db.getConnection();
-    await conn.beginTransaction();
-
-    try {
-      await conn.query(expect.any(String), [
-        in_time, in_time,
-        out_time, out_time,
-        pause_time, pause_time,
-        restart_time, restart_time,
-        delegacion, delegacion,
-        nfc_id,
-      ]);
-
-      if (action === "pause_restart") {
-        if (pauseState === "available") {
-          await conn.query(expect.any(String), [nombre, pause]);
-        } else if (pauseState === "processing") {
-          const [rows] = await conn.query(expect.any(String), [nombre]);
-          if (rows.length > 0) {
-            await conn.query(expect.any(String), [restart, rows[0].id]);
-          }
-        }
-      }
-
-      await conn.commit();
-      res.json({ success: true });
-    } catch (err) {
-      await conn.rollback();
-      res.status(500).json({ error: "Error en la base de datos", details: err.message });
-    } finally {
-      conn.release();
-    }
-  });
-
-  app.post("/vehiculos", async (req, res) => {
-    try {
-      const [rows] = await db.query("SELECT * FROM vehiculos");
-      res.json(rows);
-    } catch (error) {
-      res.status(500).json({ error: "Error interno" });
-    }
-  });
-
-  return app;
-}
-
-// ─── Test helpers ───
+// ─── Helpers ───
 
 let server;
 let port;
 
-function makeRequest(method, path, body) {
-  return new Promise((resolve) => {
+function request(method, path, body = {}) {
+  return new Promise((resolve, reject) => {
     const data = JSON.stringify(body);
-    const options = {
-      hostname: "localhost",
-      port,
-      path,
-      method,
-      headers: {
-        "Content-Type": "application/json",
-        "Content-Length": Buffer.byteLength(data),
+    const req = http.request(
+      {
+        hostname: "localhost",
+        port,
+        path,
+        method,
+        headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(data) },
       },
-    };
-
-    const req = http.request(options, (res) => {
-      let responseData = "";
-      res.on("data", (chunk) => (responseData += chunk));
-      res.on("end", () => {
-        let parsed;
-        try {
-          parsed = JSON.parse(responseData);
-        } catch {
-          parsed = responseData;
-        }
-        resolve({ status: res.statusCode, body: parsed });
-      });
-    });
-
-    req.on("error", (err) => resolve({ status: 500, body: { error: err.message } }));
+      (res) => {
+        let raw = "";
+        res.on("data", (chunk) => (raw += chunk));
+        res.on("end", () => {
+          let parsed;
+          try {
+            parsed = JSON.parse(raw);
+          } catch {
+            parsed = raw;
+          }
+          resolve({ status: res.statusCode, body: parsed });
+        });
+      }
+    );
+    req.on("error", reject);
     req.write(data);
     req.end();
   });
 }
 
-// ─── Setup / Teardown ───
+// update-fichaje responde antes de comprobar el aviso de día no laboral y libera la conexión al
+// final: se espera a ese release para que el handler haya terminado del todo
+async function waitForRelease() {
+  for (let i = 0; i < 50 && conn.release.mock.calls.length === 0; i++) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
+
+const sqlOfCall = (mockFn, n) => mockFn.mock.calls[n][0];
+const paramsOfCall = (mockFn, n) => mockFn.mock.calls[n][1];
+
+const fetchBody = (n = 0) => JSON.parse(global.fetch.mock.calls[n][1].body);
+
+// ─── Setup ───
 
 beforeAll((done) => {
-  const app = createApp(mockPool);
+  process.env.FLEXA_BACK_URL = "http://flexa.test";
+  process.env.NOTIFICATIONS_API_KEY = "test-key";
   server = app.listen(0, () => {
     port = server.address().port;
     done();
@@ -160,73 +93,70 @@ afterAll((done) => {
 });
 
 beforeEach(() => {
-  jest.clearAllMocks();
-  mockPool.getConnection.mockResolvedValue(mockConnection);
+  jest.resetAllMocks();
+  pool.getConnection.mockResolvedValue(conn);
+  conn.beginTransaction.mockResolvedValue();
+  conn.commit.mockResolvedValue();
+  conn.rollback.mockResolvedValue();
+  global.fetch = jest.fn().mockResolvedValue({ ok: true, status: 200, text: async () => "" });
+  jest.spyOn(console, "log").mockImplementation(() => {});
+  jest.spyOn(console, "error").mockImplementation(() => {});
 });
 
-// ─── Tests ───
+afterEach(() => {
+  jest.restoreAllMocks();
+});
+
+// ─── POST /api/validate ───
 
 describe("POST /api/validate", () => {
-  test("retorna datos del usuario con tarjeta válida", async () => {
-    const userData = {
-      id_user: 1,
-      nombre: "Juan",
-      chofer: "no",
-      in_time: "08:00:00",
-      pause_time: "00:00:00",
-      restart_time: "00:00:00",
-      out_time: "00:00:00",
-      advance_id: 5,
-      advance_accepted: null,
-      user_notified: 1,
-    };
+  const userData = { id_user: 1, nombre: "Juan", chofer: "no", in_time: "08:00:00", advance_id: 5 };
 
-    mockPoolQuery
-      .mockResolvedValueOnce([[userData]])
-      .mockResolvedValueOnce([{ affectedRows: 1 }]);
+  test("devuelve los datos del usuario y marca el anticipo como notificado", async () => {
+    pool.query.mockResolvedValueOnce([[userData]]).mockResolvedValueOnce([{ affectedRows: 1 }]);
 
-    const res = await makeRequest("POST", "/api/validate", {
-      cardNumber: "ABC12345",
-    });
+    const res = await request("POST", "/api/validate", { cardNumber: "ABC12345" });
 
     expect(res.status).toBe(200);
-    expect(res.body.valid).toBe(true);
-    expect(res.body.data.nombre).toBe("Juan");
+    expect(res.body).toEqual({ valid: true, data: userData });
+    expect(paramsOfCall(pool.query, 0)).toEqual(["ABC12345"]);
+    expect(sqlOfCall(pool.query, 1)).toMatch(/UPDATE registros_anticipos SET user_notified = 1/);
+    expect(paramsOfCall(pool.query, 1)).toEqual([5]);
   });
 
-  test("retorna 404 si tarjeta no encontrada", async () => {
-    mockPoolQuery.mockResolvedValueOnce([[]]);
+  test("404 si la tarjeta no tiene registro hoy", async () => {
+    pool.query.mockResolvedValueOnce([[]]);
 
-    const res = await makeRequest("POST", "/api/validate", {
-      cardNumber: "INVALID",
-    });
+    const res = await request("POST", "/api/validate", { cardNumber: "INVALID" });
 
     expect(res.status).toBe(404);
     expect(res.body.valid).toBe(false);
+    expect(pool.query).toHaveBeenCalledTimes(1);
   });
 
-  test("retorna 400 si falta cardNumber", async () => {
-    const res = await makeRequest("POST", "/api/validate", {});
+  test("400 sin cardNumber y sin tocar la BD", async () => {
+    const res = await request("POST", "/api/validate", {});
 
     expect(res.status).toBe(400);
     expect(res.body.error).toBe("Falta cardNumber");
+    expect(pool.query).not.toHaveBeenCalled();
   });
 
-  test("retorna 500 si la DB falla", async () => {
-    mockPoolQuery.mockRejectedValueOnce(new Error("Connection lost"));
+  test("500 si la BD falla", async () => {
+    pool.query.mockRejectedValueOnce(new Error("Connection lost"));
 
-    const res = await makeRequest("POST", "/api/validate", {
-      cardNumber: "ABC12345",
-    });
+    const res = await request("POST", "/api/validate", { cardNumber: "ABC12345" });
 
     expect(res.status).toBe(500);
     expect(res.body.error).toBe("Error en la base de datos");
   });
 });
 
+// ─── PUT /api/update-fichaje ───
+
 describe("PUT /api/update-fichaje", () => {
   const baseFichaje = {
-    nfc_id: "ABC123",
+    nfc_id: "NFC1",
     nombre: "Juan",
     in_time: "08:00:00",
     out_time: "00:00:00",
@@ -239,89 +169,365 @@ describe("PUT /api/update-fichaje", () => {
     delegacion: "TEST",
   };
 
-  test("actualiza fichaje correctamente", async () => {
-    mockConnQuery.mockResolvedValue([{ affectedRows: 1 }]);
+  const registroLaboral = {
+    id: 7,
+    id_user: 1,
+    usuario: "Juan",
+    tipo_fichaje: "Laboral",
+    tipo_inicial: "L",
+    fecha: "14/10/2026",
+  };
 
-    const res = await makeRequest("PUT", "/api/update-fichaje", baseFichaje);
+  // Secuencia de una acción sin pausa: UPDATE del fichaje + SELECT del registro para el aviso
+  const mockFichajeSimple = (registro = registroLaboral) =>
+    conn.query.mockResolvedValueOnce([{ affectedRows: 1 }]).mockResolvedValueOnce([registro ? [registro] : []]);
 
-    expect(res.status).toBe(200);
-    expect(res.body.success).toBe(true);
-    expect(mockBeginTransaction).toHaveBeenCalledTimes(1);
-    expect(mockCommit).toHaveBeenCalledTimes(1);
-    expect(mockRelease).toHaveBeenCalledTimes(1);
-  });
+  const put = async (body) => {
+    const res = await request("PUT", "/api/update-fichaje", { ...baseFichaje, ...body });
+    await waitForRelease();
+    return res;
+  };
 
-  test("hace rollback si la query falla", async () => {
-    mockConnQuery.mockRejectedValue(new Error("DB error"));
+  describe("transacción", () => {
+    test("actualiza, hace commit y libera la conexión", async () => {
+      mockFichajeSimple();
 
-    const res = await makeRequest("PUT", "/api/update-fichaje", baseFichaje);
+      const res = await put();
 
-    expect(res.status).toBe(500);
-    expect(mockRollback).toHaveBeenCalledTimes(1);
-    expect(mockRelease).toHaveBeenCalledTimes(1);
-  });
-
-  test("inserta pausa cuando action=pause_restart y pauseState=available", async () => {
-    mockConnQuery.mockResolvedValue([{ affectedRows: 1 }]);
-
-    const res = await makeRequest("PUT", "/api/update-fichaje", {
-      ...baseFichaje,
-      pause: "10:00:00",
-      action: "pause_restart",
-      pauseState: "available",
+      expect(res.status).toBe(200);
+      expect(res.body).toEqual({ success: true });
+      expect(conn.beginTransaction).toHaveBeenCalledTimes(1);
+      expect(conn.commit).toHaveBeenCalledTimes(1);
+      expect(conn.rollback).not.toHaveBeenCalled();
+      expect(conn.release).toHaveBeenCalledTimes(1);
     });
 
-    expect(res.status).toBe(200);
-    expect(mockConnQuery).toHaveBeenCalledTimes(2); // UPDATE + INSERT pausa
-  });
+    test("pasa los parámetros del UPDATE en el orden de los CASE", async () => {
+      mockFichajeSimple();
 
-  test("actualiza pausa existente cuando pauseState=processing", async () => {
-    mockConnQuery
-      .mockResolvedValueOnce([{ affectedRows: 1 }]) // UPDATE fichaje
-      .mockResolvedValueOnce([[{ id: 42 }]]) // SELECT pausa
-      .mockResolvedValueOnce([{ affectedRows: 1 }]); // UPDATE pausa
+      await put({ out_time: "17:00:00", action: "out" });
 
-    const res = await makeRequest("PUT", "/api/update-fichaje", {
-      ...baseFichaje,
-      restart: "10:15:00",
-      action: "pause_restart",
-      pauseState: "processing",
+      expect(sqlOfCall(conn.query, 0)).toMatch(/UPDATE registros_new/);
+      expect(paramsOfCall(conn.query, 0)).toEqual([
+        "08:00:00", "08:00:00",
+        "17:00:00", "17:00:00",
+        "00:00:00", "00:00:00",
+        "00:00:00", "00:00:00",
+        "TEST", "TEST",
+        "NFC1",
+      ]);
     });
 
-    expect(res.status).toBe(200);
-    expect(mockConnQuery).toHaveBeenCalledTimes(3);
+    test("rollback, 500 y release si el UPDATE falla", async () => {
+      conn.query.mockRejectedValueOnce(new Error("DB error"));
+
+      const res = await put();
+
+      expect(res.status).toBe(500);
+      expect(res.body.details).toBe("DB error");
+      expect(conn.commit).not.toHaveBeenCalled();
+      expect(conn.rollback).toHaveBeenCalledTimes(1);
+      expect(conn.release).toHaveBeenCalledTimes(1);
+      expect(global.fetch).not.toHaveBeenCalled();
+    });
+
+    test("500 sin romper si no se puede obtener conexión del pool", async () => {
+      pool.getConnection.mockRejectedValueOnce(new Error("pool agotado"));
+
+      const res = await request("PUT", "/api/update-fichaje", baseFichaje);
+
+      expect(res.status).toBe(500);
+      expect(conn.release).not.toHaveBeenCalled();
+    });
   });
 
-  test("siempre libera la conexión incluso con error", async () => {
-    mockConnQuery.mockRejectedValue(new Error("fail"));
+  describe("fecha objetivo", () => {
+    test("por defecto usa CURDATE()", async () => {
+      mockFichajeSimple();
 
-    await makeRequest("PUT", "/api/update-fichaje", baseFichaje);
+      await put();
 
-    expect(mockRelease).toHaveBeenCalledTimes(1);
+      expect(sqlOfCall(conn.query, 0)).toMatch(/fecha = CURDATE\(\)/);
+    });
+
+    test("salida antes de las 08:00 se imputa al día anterior (turno nocturno)", async () => {
+      mockFichajeSimple();
+
+      await put({ action: "out", out_time: "02:30:00" });
+
+      expect(sqlOfCall(conn.query, 0)).toMatch(/fecha = DATE_SUB\(CURDATE\(\), INTERVAL 1 DAY\)/);
+      // El aviso de día no laboral debe mirar el mismo registro
+      expect(sqlOfCall(conn.query, 1)).toMatch(/rn\.fecha = DATE_SUB\(CURDATE\(\), INTERVAL 1 DAY\)/);
+    });
+
+    test("respeta un fechaTarget con formato YYYY-MM-DD", async () => {
+      mockFichajeSimple();
+
+      await put({ fechaTarget: "2026-10-10" });
+
+      expect(sqlOfCall(conn.query, 0)).toMatch(/fecha = '2026-10-10'/);
+    });
+
+    test("ignora un fechaTarget malformado (no se inyecta en el SQL)", async () => {
+      mockFichajeSimple();
+
+      await put({ fechaTarget: "2026-10-10'; DROP TABLE users; --" });
+
+      expect(sqlOfCall(conn.query, 0)).toMatch(/fecha = CURDATE\(\)/);
+      expect(sqlOfCall(conn.query, 0)).not.toMatch(/DROP/);
+    });
+  });
+
+  describe("pausas", () => {
+    test("pauseState=available inserta una pausa nueva", async () => {
+      conn.query
+        .mockResolvedValueOnce([{ affectedRows: 1 }])
+        .mockResolvedValueOnce([{ insertId: 1 }])
+        .mockResolvedValueOnce([[registroLaboral]]);
+
+      const res = await put({ action: "pause_restart", pauseState: "available", pause: "10:00:00" });
+
+      expect(res.status).toBe(200);
+      expect(sqlOfCall(conn.query, 1)).toMatch(/INSERT INTO pausas/);
+      expect(paramsOfCall(conn.query, 1)).toEqual(["Juan", "10:00:00"]);
+    });
+
+    test("pauseState=processing cierra la última pausa", async () => {
+      conn.query
+        .mockResolvedValueOnce([{ affectedRows: 1 }])
+        .mockResolvedValueOnce([[{ id: 42 }]])
+        .mockResolvedValueOnce([{ affectedRows: 1 }])
+        .mockResolvedValueOnce([[registroLaboral]]);
+
+      const res = await put({ action: "pause_restart", pauseState: "processing", restart: "10:15:00" });
+
+      expect(res.status).toBe(200);
+      expect(sqlOfCall(conn.query, 2)).toMatch(/UPDATE pausas SET restart = \?/);
+      expect(paramsOfCall(conn.query, 2)).toEqual(["10:15:00", 42]);
+    });
+
+    test("pauseState=processing sin pausa abierta no actualiza nada", async () => {
+      conn.query
+        .mockResolvedValueOnce([{ affectedRows: 1 }])
+        .mockResolvedValueOnce([[]])
+        .mockResolvedValueOnce([[registroLaboral]]);
+
+      await put({ action: "pause_restart", pauseState: "processing", restart: "10:15:00" });
+
+      const sqls = conn.query.mock.calls.map(([sql]) => sql);
+      expect(sqls.some((sql) => /UPDATE pausas/.test(sql))).toBe(false);
+    });
+
+    test("otras acciones no tocan la tabla pausas", async () => {
+      mockFichajeSimple();
+
+      await put({ action: "in", pauseState: "available" });
+
+      const sqls = conn.query.mock.calls.map(([sql]) => sql);
+      expect(sqls.some((sql) => /pausas/.test(sql))).toBe(false);
+    });
+  });
+
+  describe("aviso de fichaje en día no laboral", () => {
+    test("notifica a FlexA si el día es de otro tipo (p.ej. Festivo)", async () => {
+      mockFichajeSimple({ ...registroLaboral, tipo_fichaje: "Festivo" });
+
+      await put();
+
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+      const [url, options] = global.fetch.mock.calls[0];
+      expect(url).toBe("http://flexa.test/api/notifications/emit");
+      expect(options.headers["x-api-key"]).toBe("test-key");
+      expect(fetchBody()).toMatchObject({
+        event_type: "fichaje.aviso_no_laboral",
+        priority: "normal",
+        dedupeKey: "fichaje-no-laboral-7",
+        payload: { user_id: 1, idRegistro: 7, tipo_fichaje: "Festivo", accion: "in", delegacion: "TEST" },
+      });
+    });
+
+    test.each(["Laboral", "No Laboral"])("no notifica si tipo_fichaje es '%s'", async (tipo) => {
+      mockFichajeSimple({ ...registroLaboral, tipo_fichaje: tipo });
+
+      await put();
+
+      expect(global.fetch).not.toHaveBeenCalled();
+    });
+
+    test("no notifica si tipo_inicial es 'I' aunque el día no sea laboral", async () => {
+      mockFichajeSimple({ ...registroLaboral, tipo_fichaje: "Festivo", tipo_inicial: "I" });
+
+      await put();
+
+      expect(sqlOfCall(conn.query, 1)).toMatch(/rn\.tipo_inicial/);
+      expect(global.fetch).not.toHaveBeenCalled();
+    });
+
+    test("notifica si tipo_inicial no viene informado y el día no es laboral", async () => {
+      mockFichajeSimple({ ...registroLaboral, tipo_fichaje: "Vacaciones", tipo_inicial: null });
+
+      await put();
+
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+    });
+
+    test("no notifica si tipo_fichaje está vacío", async () => {
+      mockFichajeSimple({ ...registroLaboral, tipo_fichaje: null });
+
+      await put();
+
+      expect(global.fetch).not.toHaveBeenCalled();
+    });
+
+    test("no notifica si no hay registro", async () => {
+      mockFichajeSimple(null);
+
+      await put();
+
+      expect(global.fetch).not.toHaveBeenCalled();
+    });
+
+    test("un fallo al comprobar el aviso no afecta al fichaje ya guardado", async () => {
+      conn.query.mockResolvedValueOnce([{ affectedRows: 1 }]).mockRejectedValueOnce(new Error("timeout"));
+
+      const res = await put();
+
+      expect(res.status).toBe(200);
+      expect(conn.commit).toHaveBeenCalledTimes(1);
+      expect(conn.rollback).not.toHaveBeenCalled();
+      expect(conn.release).toHaveBeenCalledTimes(1);
+    });
+
+    test("un fallo de FlexA no afecta a la respuesta de la tablet", async () => {
+      global.fetch.mockRejectedValueOnce(new Error("ECONNREFUSED"));
+      mockFichajeSimple({ ...registroLaboral, tipo_fichaje: "Festivo" });
+
+      const res = await put();
+
+      expect(res.status).toBe(200);
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+    });
   });
 });
 
-describe("POST /vehiculos", () => {
-  test("retorna lista de vehículos", async () => {
-    const vehicles = [
-      { matricula: "1234ABC", kms: 50000 },
-      { matricula: "5678DEF", kms: 30000 },
-    ];
-    mockPoolQuery.mockResolvedValueOnce([vehicles]);
+// ─── POST /procesarRegistrosVehiculos ───
 
-    const res = await makeRequest("POST", "/vehiculos", {});
+describe("POST /procesarRegistrosVehiculos", () => {
+  const base = {
+    usuario: "Juan",
+    inicio_viaje: "00:00:00",
+    fin_viaje: "00:00:00",
+    selectedVehicle: "1234ABC",
+    kmsSubmit: 50000,
+    kmsProximaRevisionManual: "",
+  };
 
-    expect(res.status).toBe(200);
-    expect(res.body).toHaveLength(2);
-    expect(res.body[0].matricula).toBe("1234ABC");
+  test("404 y rollback si el usuario no tiene registro hoy", async () => {
+    conn.query.mockResolvedValueOnce([[]]);
+
+    const res = await request("POST", "/procesarRegistrosVehiculos", base);
+
+    expect(res.status).toBe(404);
+    expect(conn.rollback).toHaveBeenCalledTimes(1);
+    expect(conn.commit).not.toHaveBeenCalled();
+    expect(conn.release).toHaveBeenCalledTimes(1);
   });
 
-  test("retorna 500 si hay error de DB", async () => {
-    mockPoolQuery.mockRejectedValueOnce(new Error("DB error"));
+  test("sin viaje en curso inicia uno nuevo (revisión vacía → null)", async () => {
+    conn.query
+      .mockResolvedValueOnce([[{ id: 10 }]])
+      .mockResolvedValueOnce([{ affectedRows: 1 }])
+      .mockResolvedValueOnce([{ insertId: 1 }]);
 
-    const res = await makeRequest("POST", "/vehiculos", {});
+    const res = await request("POST", "/procesarRegistrosVehiculos", base);
+
+    expect(res.status).toBe(200);
+    expect(paramsOfCall(conn.query, 1)).toEqual([50000, null, null, "1234ABC"]);
+    expect(sqlOfCall(conn.query, 2)).toMatch(/INSERT INTO registros_vehiculos/);
+    expect(paramsOfCall(conn.query, 2)).toEqual(["1234ABC", 50000, null, 10]);
+    expect(conn.commit).toHaveBeenCalledTimes(1);
+  });
+
+  test("con viaje en curso lo finaliza", async () => {
+    conn.query
+      .mockResolvedValueOnce([[{ id: 10 }]])
+      .mockResolvedValueOnce([{ affectedRows: 1 }])
+      .mockResolvedValueOnce([{ affectedRows: 1 }]);
+
+    const res = await request("POST", "/procesarRegistrosVehiculos", {
+      ...base,
+      inicio_viaje: "08:00:00",
+      kmsSubmit: 50120,
+      kmsProximaRevisionManual: 60000,
+    });
+
+    expect(res.status).toBe(200);
+    expect(sqlOfCall(conn.query, 2)).toMatch(/UPDATE registros_vehiculos/);
+    expect(paramsOfCall(conn.query, 2)).toEqual(["1234ABC", 50120, 60000, 10]);
+  });
+
+  test("500, rollback y release si falla la BD", async () => {
+    conn.query.mockResolvedValueOnce([[{ id: 10 }]]).mockRejectedValueOnce(new Error("DB error"));
+
+    const res = await request("POST", "/procesarRegistrosVehiculos", base);
+
+    expect(res.status).toBe(500);
+    expect(conn.rollback).toHaveBeenCalledTimes(1);
+    expect(conn.release).toHaveBeenCalledTimes(1);
+  });
+});
+
+// ─── POST /vehiculos ───
+
+describe("POST /vehiculos", () => {
+  test("devuelve la lista de vehículos", async () => {
+    const vehicles = [{ matricula: "1234ABC", kms: 50000 }, { matricula: "5678DEF", kms: 30000 }];
+    pool.query.mockResolvedValueOnce([vehicles]);
+
+    const res = await request("POST", "/vehiculos");
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual(vehicles);
+  });
+
+  test("500 si hay error de BD", async () => {
+    pool.query.mockRejectedValueOnce(new Error("DB error"));
+
+    const res = await request("POST", "/vehiculos");
 
     expect(res.status).toBe(500);
     expect(res.body.error).toBe("Error interno");
+  });
+});
+
+// ─── POST /procesarAnticipos ───
+
+describe("POST /procesarAnticipos", () => {
+  const anticipo = { id_user: 1, nombre: "Juan", amount: 200, delegacion: "TEST" };
+
+  test("guarda el anticipo y notifica a FlexA con prioridad alta", async () => {
+    pool.query.mockResolvedValueOnce([{ insertId: 99 }]);
+
+    const res = await request("POST", "/procesarAnticipos", anticipo);
+
+    expect(res.status).toBe(200);
+    expect(res.body.success).toBe(true);
+    expect(paramsOfCall(pool.query, 0)).toEqual([1, 200]);
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+    expect(fetchBody()).toMatchObject({
+      event_type: "anticipo.aviso_peticion",
+      priority: "high",
+      dedupeKey: "anticipo-99",
+      payload: { user_id: 1, idRegistro: 99, amount: 200, delegacion: "TEST" },
+    });
+  });
+
+  test("500 y sin notificación si falla el INSERT", async () => {
+    pool.query.mockRejectedValueOnce(new Error("DB error"));
+
+    const res = await request("POST", "/procesarAnticipos", anticipo);
+
+    expect(res.status).toBe(500);
+    expect(global.fetch).not.toHaveBeenCalled();
   });
 });

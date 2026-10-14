@@ -1,7 +1,7 @@
 {
   "name": "fichaflex-tablets-react",
   "private": true,
-  "version": "2.5.1",
+  "version": "2.5.2",
   "type": "module",
   "scripts": {
     "dev": "concurrently \"npm run start-api\" \"vite\" \"wait-on http://localhost:5173 && electron --no-sandbox .\"",
@@ -11,7 +11,8 @@
     "lint": "eslint .",
     "preview": "vite preview",
     "package": "electron-builder",
-    "start": "electron ."
+    "start": "electron .",
+    "test": "jest"
   },
   "dependencies": {
     "@azure/identity": "^4.13.0",
