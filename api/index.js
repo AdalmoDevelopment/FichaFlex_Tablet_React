@@ -47,7 +47,10 @@ const ipLocal = () => {
 // latido de siempre en vez de dejar de reportar.
 let reportarIp = true;
 
-setInterval(async () => {
+// En los tests (NODE_ENV=test, lo pone Jest) se importa la app sin latido ni puerto abierto
+const isTest = process.env.NODE_ENV === 'test';
+
+if (!isTest) setInterval(async () => {
   if (keepAliveRunning) return;
   keepAliveRunning = true;
 
@@ -308,7 +311,7 @@ app.put('/api/update-fichaje', async (req, res) => {
     // hace que solo se notifique el primer fichaje del día aunque se emita en cada acción.
     try {
       const [registroRows] = await conn.query(`
-        SELECT rn.id, rn.id_user, rn.usuario, rn.tipo_fichaje,
+        SELECT rn.id, rn.id_user, rn.usuario, rn.tipo_fichaje, rn.tipo_inicial,
           DATE_FORMAT(rn.fecha, '%d/%m/%Y') AS fecha
         FROM registros_new rn
         JOIN users u ON rn.id_user = u.id
@@ -317,7 +320,7 @@ app.put('/api/update-fichaje', async (req, res) => {
       `, [nfc_id]);
       const registro = registroRows[0];
 
-      if (registro && registro.tipo_fichaje && registro.tipo_fichaje !== 'Laboral' && registro.tipo_fichaje !== 'No Laboral') {
+      if (registro && registro.tipo_fichaje && registro.tipo_fichaje !== 'Laboral' && registro.tipo_fichaje !== 'No Laboral' && registro.tipo_inicial !== 'I') {
         const hora = new Date().toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' });
         emitNotification('fichaje.aviso_no_laboral', {
           user_id: registro.id_user,
@@ -489,6 +492,10 @@ app.post('/procesarAnticipos', async (req, res) => {
   }
 });
 
-app.listen(PORT, () => {
-  console.log(`API backend escuchando en http://localhost:${PORT}`);
-});
+if (!isTest) {
+  app.listen(PORT, () => {
+    console.log(`API backend escuchando en http://localhost:${PORT}`);
+  });
+}
+
+export default app;
