@@ -1,5 +1,8 @@
 import React, { useEffect, useRef } from "react";
 
+const FPS = 30;
+const FLAKE_COUNT = 60;
+
 const SnowCanvas = () => {
   const canvasRef = useRef(null);
 
@@ -7,6 +10,8 @@ const SnowCanvas = () => {
     const canvas = canvasRef.current;
     const ctx = canvas.getContext("2d");
     const snowflakes = [];
+    let rafId;
+    let last = 0;
 
     const resizeCanvas = () => {
       canvas.width = window.innerWidth;
@@ -16,7 +21,7 @@ const SnowCanvas = () => {
     resizeCanvas();
     window.addEventListener("resize", resizeCanvas);
 
-    for (let i = 0; i < 150; i++) {
+    for (let i = 0; i < FLAKE_COUNT; i++) {
       snowflakes.push({
         x: Math.random() * canvas.width,
         y: Math.random() * canvas.height,
@@ -26,25 +31,31 @@ const SnowCanvas = () => {
       });
     }
 
-    const update = () => {
+    const update = (t) => {
+      rafId = requestAnimationFrame(update);
+      if (document.hidden || t - last < 1000 / FPS) return;
+      last = t;
+
       ctx.clearRect(0, 0, canvas.width, canvas.height);
-      for (let flake of snowflakes) {
-        flake.y += flake.speedY;
-        flake.x += flake.speedX;
+      ctx.fillStyle = "white";
+      ctx.beginPath();
+      for (const flake of snowflakes) {
+        // x2 para compensar la bajada de 60 a 30 fps
+        flake.y += flake.speedY * 2;
+        flake.x += flake.speedX * 2;
         if (flake.y > canvas.height) flake.y = 0;
         if (flake.x > canvas.width) flake.x = 0;
         if (flake.x < 0) flake.x = canvas.width;
-        ctx.beginPath();
+        ctx.moveTo(flake.x + flake.radius, flake.y);
         ctx.arc(flake.x, flake.y, flake.radius, 0, Math.PI * 2);
-        ctx.fillStyle = "white";
-        ctx.fill();
       }
-      requestAnimationFrame(update);
+      ctx.fill();
     };
 
-    update();
+    rafId = requestAnimationFrame(update);
 
     return () => {
+      cancelAnimationFrame(rafId);
       window.removeEventListener("resize", resizeCanvas);
     };
   }, []);
